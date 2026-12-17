@@ -1,0 +1,860 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>🥕 保卫萝卜 - 单关卡塔防</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #2f3b2f;
+    font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    padding: 20px;
+  }
+  .wrap { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  .hud {
+    display: flex; align-items: center; gap: 18px;
+    background: #3f4a3f; color: #fff;
+    padding: 10px 20px; border-radius: 12px;
+    box-shadow: 0 4px 12px rgba(0,0,0,.3);
+    flex-wrap: wrap; justify-content: center;
+  }
+  .hud .title { font-size: 20px; font-weight: bold; margin-right: 6px; }
+  .hud .stat { font-size: 16px; white-space: nowrap; }
+  .hud .stat b { font-size: 18px; }
+  .hud button {
+    border: none; cursor: pointer; padding: 7px 14px;
+    border-radius: 8px; font-size: 14px; font-weight: bold;
+    transition: transform .1s, filter .1s;
+  }
+  .hud button:hover { transform: translateY(-2px); filter: brightness(1.1); }
+  #startBtn { background: #ffb400; color: #4a3400; }
+  #speedBtn { background: #5b8def; color: #fff; }
+  #restartBtn { background: #e05a5a; color: #fff; }
+  canvas {
+    border-radius: 12px;
+    box-shadow: 0 6px 20px rgba(0,0,0,.4);
+    display: block;
+    cursor: pointer;
+  }
+  .tip { color: #cfe0cf; font-size: 13px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hud">
+    <div class="title">🥕 保卫萝卜</div>
+    <div class="stat">💰 <b id="money">200</b></div>
+    <div class="stat">🌊 波次 <b id="wave">0 / 10</b></div>
+    <div class="stat">❤️ 萝卜血量 <b id="lives">10</b></div>
+    <button id="startBtn">开始游戏</button>
+    <button id="speedBtn">⏩ x1</button>
+    <button id="restartBtn">🔄 重来</button>
+  </div>
+  <canvas id="game" width="900" height="600"></canvas>
+  <div class="tip">点击草地上的 <b>⭕</b> 建炮塔 · 点击已建好的塔可 <b>升级/出售</b> · 撑过 10 波即胜利</div>
+</div>
+
+<script>
+"use strict";
+/* =========================================================
+   保卫萝卜（单关卡塔防）— 纯 Canvas 实现
+   网格：15 列 x 10 行，每格 60px，画布 900 x 600
+   ========================================================= */
+
+const $ = id => document.getElementById(id);
+const canvas = $('game');
+const ctx = canvas.getContext('2d');
+
+// ---------- 地图常量 ----------
+const COLS = 15, ROWS = 10, CELL = 60;
+const W = COLS * CELL, H = ROWS * CELL;   // 900 x 600
+
+// 怪物路径拐点（格子坐标），起点在屏幕外左侧
+const WAYPOINTS = [
+  [-1, 1], [6, 1], [6, 4], [1, 4], [1, 7], [9, 7], [9, 3], [13, 3], [13, 9]
+];
+// 拐点转像素
+const PATH = WAYPOINTS.map(([c, r]) => ({ x: c * CELL + CELL / 2, y: r * CELL + CELL / 2 }));
+
+// 萝卜（基地）位置：终点格子
+const CARROT = { col: 13, row: 9, x: 13 * CELL + CELL / 2, y: 9 * CELL + CELL / 2 };
+
+// 可建造炮塔的草地格子（已避开路径）
+const BUILD_SPOTS = [
+  [2,2],[4,2],[8,2],[11,2],
+  [0,3],[3,3],[5,3],[8,3],
+  [2,5],[5,5],[7,5],[11,5],
+  [0,6],[3,6],[6,6],[11,6],
+  [2,8],[5,8],[8,8],[11,8],
+  [0,9],[3,9],[6,9],[10,9],
+];
+
+// ---------- 炮塔定义 ----------
+const TOWERS = {
+  bottle: { name: '瓶子塔', cost: 100, range: 150, damage: 14, rate: 1.0, color: '#4aa3df', splash: 0,  slow: 0,   slowDur: 0,   desc: '单体攻击' },
+  freeze: { name: '冰冻塔', cost: 150, range: 130, damage: 6,  rate: 0.8, color: '#7fd4f0', splash: 0,  slow: 0.5, slowDur: 1.5, desc: '减速敌人' },
+  rocket: { name: '火箭塔', cost: 220, range: 180, damage: 32, rate: 0.5, color: '#e86a4a', splash: 46, slow: 0,   slowDur: 0,   desc: '范围溅射' },
+};
+
+// ---------- 怪物类型 ----------
+const MONSTERS = {
+  normal: { hp: 40,  speed: 55, reward: 12, radius: 14, color: '#7ec850', dmgToBase: 1 },
+  fast:   { hp: 24,  speed: 95, reward: 10, radius: 11, color: '#f5c542', dmgToBase: 1 },
+  tank:   { hp: 120, speed: 40, reward: 22, radius: 18, color: '#e07b3f', dmgToBase: 2 },
+  boss:   { hp: 520, speed: 30, reward: 80, radius: 24, color: '#d64550', dmgToBase: 3 },
+};
+
+// ---------- 波次配置（10 波） ----------
+const WAVES = [
+  { spawns: [ {t:'normal', n:5, hpMul:1.0} ] },
+  { spawns: [ {t:'normal', n:6, hpMul:1.2} ] },
+  { spawns: [ {t:'normal', n:5, hpMul:1.3}, {t:'fast', n:3, hpMul:0.9} ] },
+  { spawns: [ {t:'normal', n:6, hpMul:1.5}, {t:'fast', n:4, hpMul:1.0} ] },
+  { spawns: [ {t:'normal', n:6, hpMul:1.6}, {t:'tank', n:2, hpMul:1.2} ] },
+  { spawns: [ {t:'fast', n:6, hpMul:1.2}, {t:'tank', n:3, hpMul:1.4} ] },
+  { spawns: [ {t:'normal', n:8, hpMul:1.8}, {t:'fast', n:4, hpMul:1.3}, {t:'tank', n:2, hpMul:1.6} ] },
+  { spawns: [ {t:'normal', n:8, hpMul:2.0}, {t:'tank', n:4, hpMul:1.8} ] },
+  { spawns: [ {t:'tank', n:6, hpMul:2.0}, {t:'fast', n:8, hpMul:1.5} ] },
+  { spawns: [ {t:'normal', n:6, hpMul:2.2}, {t:'tank', n:4, hpMul:2.2}, {t:'boss', n:1, hpMul:1.0} ] },
+];
+const MAX_LEVEL = 3;
+
+// ---------- 游戏状态 ----------
+let money, lives, waveIndex, gameState, speedMult, gameTime;
+let monsters, towers, bullets, effects, floats;
+let spawnQueue, spawnTimer, waveGap;
+let ui;        // 当前打开的 UI 面板
+let mouse = { x: -1, y: -1 };
+
+// =========================================================
+// 初始化
+// =========================================================
+function reset() {
+  money = 200;
+  lives = 10;
+  waveIndex = 0;
+  gameState = 'idle';
+  speedMult = 1;
+  gameTime = 0;
+  monsters = [];
+  towers = [];
+  bullets = [];
+  effects = [];
+  floats = [];
+  spawnQueue = [];
+  spawnTimer = 0;
+  waveGap = 3;
+  ui = null;
+  updateHUD();
+}
+
+function startGame() {
+  reset();
+  gameState = 'running';
+  waveGap = 2;           // 第一波前给 2 秒准备
+  $('startBtn').textContent = '⏸ 暂停';
+}
+
+// =========================================================
+// 工具
+// =========================================================
+function towerStats(t) {
+  const b = TOWERS[t.type];
+  const dmg  = b.damage  * Math.pow(1.5,  t.level - 1);
+  const range= b.range  * Math.pow(1.12, t.level - 1);
+  const rate = b.rate   * Math.pow(1.15, t.level - 1);
+  return { damage: dmg, range: range, rate: rate, splash: b.splash, slow: b.slow, slowDur: b.slowDur, color: b.color, name: b.name };
+}
+function upgradeCost(t) { return TOWERS[t.type].cost * t.level; }
+function sellValue(t)   { return Math.round(t.spent * 0.7); }
+
+function addFloat(x, y, text, color) {
+  floats.push({ x, y, text, color, life: 1.2, maxLife: 1.2 });
+}
+function addEffect(x, y, r, color, type) {
+  effects.push({ x, y, r, color, type, life: 0.35, maxLife: 0.35 });
+}
+
+// =========================================================
+// 波次 / 生成
+// =========================================================
+function loadWave(w) {  // w: 1-based
+  spawnQueue = [];
+  const def = WAVES[w - 1];
+  for (const g of def.spawns) {
+    for (let i = 0; i < g.n; i++) spawnQueue.push({ type: g.t, hpMul: g.hpMul });
+  }
+  spawnTimer = 0.5;
+}
+
+function spawnMonster(type, hpMul) {
+  const base = MONSTERS[type];
+  const m = {
+    type,
+    x: PATH[0].x, y: PATH[0].y,
+    pathIndex: 1,
+    baseSpeed: base.speed,
+    hp: base.hp * hpMul,
+    maxHp: base.hp * hpMul,
+    reward: base.reward,
+    radius: base.radius,
+    color: base.color,
+    dmgToBase: base.dmgToBase,
+    slowFactor: 1, slowUntil: 0,
+    dist: 0,
+    dead: false, reached: false,
+  };
+  monsters.push(m);
+}
+
+function updateWave(dt) {
+  // 生成阶段
+  if (spawnQueue.length > 0) {
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      const next = spawnQueue.shift();
+      spawnMonster(next.type, next.hpMul);
+      spawnTimer = 0.55;
+    }
+    return;
+  }
+  // 场上清空后：进入下一波或胜利
+  if (monsters.length === 0) {
+    if (waveIndex >= WAVES.length) { gameOver(true); return; }
+    waveGap -= dt;
+    if (waveGap <= 0) {
+      waveIndex++;
+      loadWave(waveIndex);
+      waveGap = 3;
+    }
+  }
+}
+
+// =========================================================
+// 怪物 / 炮塔更新
+// =========================================================
+function moveMonster(m, dt) {
+  const target = PATH[m.pathIndex];
+  const dx = target.x - m.x, dy = target.y - m.y;
+  const d = Math.hypot(dx, dy);
+  const speed = m.baseSpeed * m.slowFactor;
+  const step = speed * dt;
+  if (d <= step) {
+    m.x = target.x; m.y = target.y;
+    m.pathIndex++;
+    m.dist += d;
+    if (m.pathIndex >= PATH.length) m.reached = true;
+  } else {
+    m.x += dx / d * step;
+    m.y += dy / d * step;
+    m.dist += step;
+  }
+}
+
+function updateMonsters(dt) {
+  for (const m of monsters) {
+    moveMonster(m, dt);
+    if (m.slowFactor < 1 && gameTime > m.slowUntil) m.slowFactor = 1;
+  }
+  for (let i = monsters.length - 1; i >= 0; i--) {
+    const m = monsters[i];
+    if (m.reached) {
+      lives -= m.dmgToBase;
+      addFloat(CARROT.x, CARROT.y - 20, '-' + m.dmgToBase, '#ff5a5a');
+      monsters.splice(i, 1);
+      if (lives <= 0) { lives = 0; gameOver(false); }
+    } else if (m.dead) {
+      money += m.reward;
+      addFloat(m.x, m.y - m.radius, '+' + m.reward, '#ffd24a');
+      addEffect(m.x, m.y, m.radius, m.color, 'die');
+      monsters.splice(i, 1);
+    }
+  }
+}
+
+function updateTowers(dt) {
+  for (const t of towers) {
+    const st = towerStats(t);
+    t.cd = (t.cd || 0) - dt;
+    // 找射程内走得最远的怪
+    let best = null, bestDist = -1;
+    for (const m of monsters) {
+      const d = Math.hypot(m.x - t.x, m.y - t.y);
+      if (d <= st.range && m.dist > bestDist) { best = m; bestDist = m.dist; }
+    }
+    if (best) t.angle = Math.atan2(best.y - t.y, best.x - t.x);
+    if (best && t.cd <= 0) {
+      t.cd = 1 / st.rate;
+      bullets.push({
+        x: t.x, y: t.y,
+        target: best,
+        damage: st.damage,
+        splash: st.splash,
+        slow: st.slow,
+        slowDur: st.slowDur,
+        color: st.color,
+        speed: 340,
+      });
+    } else if (!best && t.cd < 0) {
+      t.cd = 0;
+    }
+  }
+}
+
+function updateBullets(dt) {
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    const tgt = b.target;
+    if (tgt && tgt.hp > 0 && !tgt.reached && !tgt.dead) {
+      const dx = tgt.x - b.x, dy = tgt.y - b.y;
+      const d = Math.hypot(dx, dy);
+      const step = b.speed * dt;
+      if (d <= step || d <= tgt.radius + 4) {
+        applyHit(b, tgt);
+        bullets.splice(i, 1);
+      } else {
+        b.x += dx / d * step;
+        b.y += dy / d * step;
+      }
+    } else {
+      bullets.splice(i, 1); // 目标已失效
+    }
+  }
+}
+
+function applyHit(b, tgt) {
+  if (b.splash > 0) {
+    addEffect(tgt.x, tgt.y, b.splash, b.color, 'explode');
+    for (const m of monsters) {
+      if (Math.hypot(m.x - tgt.x, m.y - tgt.y) <= b.splash + m.radius) {
+        m.hp -= b.damage;
+        if (m.hp <= 0) m.dead = true;
+      }
+    }
+  } else {
+    tgt.hp -= b.damage;
+    if (b.slow > 0) {
+      tgt.slowFactor = Math.min(tgt.slowFactor, 1 - b.slow);
+      tgt.slowUntil = gameTime + b.slowDur;
+    }
+    if (tgt.hp <= 0) tgt.dead = true;
+    addEffect(tgt.x, tgt.y, 9, b.color, 'hit');
+  }
+}
+
+function updateEffects(dt) {
+  for (let i = effects.length - 1; i >= 0; i--) {
+    effects[i].life -= dt;
+    if (effects[i].life <= 0) effects.splice(i, 1);
+  }
+  for (let i = floats.length - 1; i >= 0; i--) {
+    const f = floats[i];
+    f.life -= dt;
+    f.y -= 28 * dt;
+    if (f.life <= 0) floats.splice(i, 1);
+  }
+}
+
+// =========================================================
+// 建造 / 升级 / 出售
+// =========================================================
+function placeTower(col, row, type) {
+  const def = TOWERS[type];
+  if (money < def.cost) { addFloat(col * CELL + 30, row * CELL + 10, '金币不足!', '#ff6a6a'); return; }
+  money -= def.cost;
+  towers.push({
+    type, col, row,
+    x: col * CELL + CELL / 2, y: row * CELL + CELL / 2,
+    level: 1, cd: 0, angle: -Math.PI / 2, spent: def.cost,
+  });
+  ui = null;
+  updateHUD();
+}
+
+function upgradeTower(t) {
+  if (t.level >= MAX_LEVEL) return;
+  const cost = upgradeCost(t);
+  if (money < cost) { addFloat(t.x, t.y - 40, '金币不足!', '#ff6a6a'); return; }
+  money -= cost;
+  t.spent += cost;
+  t.level++;
+  updateHUD();
+}
+
+function sellTower(t) {
+  money += sellValue(t);
+  const idx = towers.indexOf(t);
+  if (idx >= 0) towers.splice(idx, 1);
+  ui = null;
+  updateHUD();
+}
+
+// =========================================================
+// 胜负
+// =========================================================
+function gameOver(win) {
+  gameState = win ? 'won' : 'lost';
+  $('startBtn').textContent = '🔁 再来一局';
+}
+
+// =========================================================
+// 主更新
+// =========================================================
+function update(dt) {
+  gameTime += dt;
+  updateWave(dt);
+  updateMonsters(dt);
+  updateTowers(dt);
+  updateBullets(dt);
+  updateEffects(dt);
+}
+
+// =========================================================
+// 渲染
+// =========================================================
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  drawMap();
+  drawTowers();
+  drawMonsters();
+  drawBullets();
+  drawEffects();
+  drawFloats();
+  drawPanels();
+  if (gameState === 'paused') drawOverlay('⏸ 已暂停');
+  else if (gameState === 'won') drawOverlay('🎉 胜利！萝卜保住啦！');
+  else if (gameState === 'lost') drawOverlay('💔 萝卜被吃掉了...');
+}
+
+function drawMap() {
+  // 草地
+  ctx.fillStyle = '#9ccb5e';
+  ctx.fillRect(0, 0, W, H);
+  // 草地格子线（淡淡的）
+  ctx.strokeStyle = 'rgba(255,255,255,.12)';
+  ctx.lineWidth = 1;
+  for (let c = 0; c <= COLS; c++) { ctx.beginPath(); ctx.moveTo(c * CELL, 0); ctx.lineTo(c * CELL, H); ctx.stroke(); }
+  for (let r = 0; r <= ROWS; r++) { ctx.beginPath(); ctx.moveTo(0, r * CELL); ctx.lineTo(W, r * CELL); ctx.stroke(); }
+
+  // 路径（粗圆角折线）
+  ctx.beginPath();
+  ctx.moveTo(PATH[0].x, PATH[0].y);
+  for (let i = 1; i < PATH.length; i++) ctx.lineTo(PATH[i].x, PATH[i].y);
+  ctx.lineWidth = CELL * 0.72;
+  ctx.strokeStyle = '#e3c48d';
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.stroke();
+  // 路径内线（让路更有层次）
+  ctx.lineWidth = CELL * 0.72 - 8;
+  ctx.strokeStyle = '#d6b47c';
+  ctx.stroke();
+
+  drawCarrot();
+  drawBuildSpots();
+}
+
+function drawCarrot() {
+  const { x, y } = CARROT;
+  // 叶子
+  ctx.fillStyle = '#3fa34d';
+  ctx.beginPath();
+  ctx.moveTo(x, y - 16);
+  ctx.quadraticCurveTo(x - 12, y - 34, x - 6, y - 40);
+  ctx.quadraticCurveTo(x, y - 30, x + 2, y - 42);
+  ctx.quadraticCurveTo(x + 12, y - 32, x + 10, y - 16);
+  ctx.closePath();
+  ctx.fill();
+  // 身体（橙红萝卜）
+  const g = ctx.createRadialGradient(x - 6, y - 8, 4, x, y, 26);
+  g.addColorStop(0, '#ffb15c');
+  g.addColorStop(1, '#f06a2a');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(x - 18, y - 8);
+  ctx.quadraticCurveTo(x, y - 28, x + 18, y - 8);
+  ctx.quadraticCurveTo(x + 10, y + 26, x, y + 28);
+  ctx.quadraticCurveTo(x - 10, y + 26, x - 18, y - 8);
+  ctx.closePath();
+  ctx.fill();
+  // 眼睛
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(x - 6, y - 6, 3.4, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + 6, y - 6, 3.4, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#3a2a1a';
+  ctx.beginPath(); ctx.arc(x - 6, y - 5, 1.6, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + 6, y - 5, 1.6, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawBuildSpots() {
+  for (const [c, r] of BUILD_SPOTS) {
+    const x = c * CELL + CELL / 2, y = r * CELL + CELL / 2;
+    const hasTower = towers.some(t => t.col === c && t.row === r);
+    if (hasTower) continue;
+    const hover = Math.hypot(mouse.x - x, mouse.y - y) < 24;
+    ctx.fillStyle = hover ? 'rgba(255,255,255,.35)' : 'rgba(255,255,255,.16)';
+    ctx.beginPath(); ctx.arc(x, y, 16, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,.55)';
+    ctx.setLineDash([5, 4]);
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(x, y, 18, 0, Math.PI * 2); ctx.stroke();
+    ctx.setLineDash([]);
+    // hover 时显示参考射程
+    if (hover) {
+      ctx.fillStyle = 'rgba(74,163,223,.08)';
+      ctx.beginPath(); ctx.arc(x, y, TOWERS.bottle.range, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(74,163,223,.4)';
+      ctx.beginPath(); ctx.arc(x, y, TOWERS.bottle.range, 0, Math.PI * 2); ctx.stroke();
+    }
+  }
+}
+
+function drawTowers() {
+  for (const t of towers) {
+    const st = towerStats(t);
+    const selected = ui && ui.kind === 'tower' && ui.tower === t;
+    if (selected) {
+      ctx.fillStyle = 'rgba(255,255,255,.10)';
+      ctx.beginPath(); ctx.arc(t.x, t.y, st.range, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,.5)';
+      ctx.setLineDash([6, 5]);
+      ctx.beginPath(); ctx.arc(t.x, t.y, st.range, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    // 底座
+    ctx.fillStyle = 'rgba(0,0,0,.18)';
+    ctx.beginPath(); ctx.arc(t.x, t.y + 2, 20, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = st.color;
+    ctx.beginPath(); ctx.arc(t.x, t.y, 17, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,.3)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    // 炮管（朝 angle）
+    ctx.save();
+    ctx.translate(t.x, t.y);
+    ctx.rotate(t.angle);
+    ctx.fillStyle = darken(st.color);
+    ctx.fillRect(0, -5, 22, 10);
+    ctx.fillStyle = st.color;
+    ctx.beginPath(); ctx.arc(0, 0, 7, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    // 冰冻塔画雪花标记
+    if (t.type === 'freeze') {
+      ctx.fillStyle = '#fff';
+      ctx.font = '13px sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('❄', t.x, t.y);
+    }
+    // 等级
+    if (t.level > 1) {
+      ctx.fillStyle = '#ffd24a';
+      ctx.font = 'bold 12px sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('★'.repeat(t.level - 1), t.x, t.y - 26);
+    }
+  }
+}
+
+function darken(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = Math.max(0, (n >> 16) - 40), g = Math.max(0, ((n >> 8) & 255) - 40), b = Math.max(0, (n & 255) - 40);
+  return `rgb(${r},${g},${b})`;
+}
+
+function drawMonsters() {
+  for (const m of monsters) {
+    // 身体
+    ctx.fillStyle = m.color;
+    ctx.beginPath(); ctx.arc(m.x, m.y, m.radius, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = m.slowFactor < 1 ? '#4fc3f7' : 'rgba(0,0,0,.25)';
+    ctx.lineWidth = m.slowFactor < 1 ? 3 : 2;
+    ctx.stroke();
+    // 眼睛
+    const ex = m.radius * 0.45, ey = -m.radius * 0.2, er = m.radius * 0.34;
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(m.x - ex, m.y + ey, er, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(m.x + ex, m.y + ey, er, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#2b2b2b';
+    ctx.beginPath(); ctx.arc(m.x - ex + 1, m.y + ey, er * 0.5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(m.x + ex + 1, m.y + ey, er * 0.5, 0, Math.PI * 2); ctx.fill();
+    // 血条
+    const w = m.radius * 2, hpRatio = Math.max(0, m.hp / m.maxHp);
+    ctx.fillStyle = 'rgba(0,0,0,.5)';
+    ctx.fillRect(m.x - w / 2, m.y - m.radius - 9, w, 4);
+    ctx.fillStyle = hpRatio > 0.5 ? '#6fd94a' : hpRatio > 0.25 ? '#f5c542' : '#ff5a5a';
+    ctx.fillRect(m.x - w / 2, m.y - m.radius - 9, w * hpRatio, 4);
+  }
+}
+
+function drawBullets() {
+  for (const b of bullets) {
+    ctx.fillStyle = b.color;
+    ctx.beginPath(); ctx.arc(b.x, b.y, 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,.7)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+}
+
+function drawEffects() {
+  for (const e of effects) {
+    const p = e.life / e.maxLife; // 1 -> 0
+    if (e.type === 'explode') {
+      ctx.fillStyle = `rgba(255,160,60,${0.5 * p})`;
+      ctx.beginPath(); ctx.arc(e.x, e.y, e.r * (1 - p) + 6, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = `rgba(255,220,120,${0.8 * p})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(e.x, e.y, e.r * (1 - p), 0, Math.PI * 2); ctx.stroke();
+    } else if (e.type === 'hit') {
+      ctx.strokeStyle = `rgba(255,255,255,${0.9 * p})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(e.x, e.y, e.r * (1 - p) + 3, 0, Math.PI * 2); ctx.stroke();
+    } else { // die
+      ctx.fillStyle = `rgba(255,255,255,${0.5 * p})`;
+      ctx.beginPath(); ctx.arc(e.x, e.y, e.r * (1 - p) + 4, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+}
+
+function drawFloats() {
+  for (const f of floats) {
+    ctx.globalAlpha = Math.max(0, f.life / f.maxLife);
+    ctx.fillStyle = f.color;
+    ctx.font = 'bold 15px "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.strokeStyle = 'rgba(0,0,0,.4)';
+    ctx.lineWidth = 3;
+    ctx.strokeText(f.text, f.x, f.y);
+    ctx.fillText(f.text, f.x, f.y);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawOverlay(text) {
+  ctx.fillStyle = 'rgba(0,0,0,.55)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 40px "Microsoft YaHei", sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(text, W / 2, H / 2);
+}
+
+// =========================================================
+// UI 面板（建造菜单 / 塔详情）
+// =========================================================
+function drawPanels() {
+  if (!ui) return;
+  if (ui.kind === 'build') drawBuildMenu(ui);
+  else if (ui.kind === 'tower') drawTowerPanel(ui);
+}
+
+function drawBuildMenu(ui) {
+  const types = Object.keys(TOWERS);
+  const cw = 72, ch = 86, gap = 6;
+  const totalW = types.length * cw + (types.length - 1) * gap;
+  let mx = ui.x - totalW / 2;
+  let my = ui.y - ch - 18;
+  mx = Math.max(6, Math.min(mx, W - totalW - 6));
+  my = Math.max(6, my);
+  ui.menuRect = { mx, my, cw, ch, gap, types };
+
+  // 背景
+  roundRect(mx - 8, my - 8, totalW + 16, ch + 16, 10);
+  ctx.fillStyle = 'rgba(40,46,40,.95)';
+  ctx.fill();
+
+  types.forEach((type, i) => {
+    const x = mx + i * (cw + gap);
+    const def = TOWERS[type];
+    const afford = money >= def.cost;
+    // 卡片底
+    ctx.fillStyle = afford ? 'rgba(255,255,255,.10)' : 'rgba(255,255,255,.04)';
+    roundRect(x, my, cw, ch, 8); ctx.fill();
+    // 图标
+    ctx.fillStyle = def.color;
+    ctx.beginPath(); ctx.arc(x + cw / 2, my + 24, 14, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,.3)'; ctx.lineWidth = 2; ctx.stroke();
+    if (type === 'freeze') { ctx.fillStyle = '#fff'; ctx.font = '12px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText('❄', x + cw / 2, my + 24); }
+    // 名字
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 12px "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(def.name, x + cw / 2, my + 48);
+    // 价格
+    ctx.fillStyle = afford ? '#ffd24a' : '#ff8a8a';
+    ctx.font = '12px "Microsoft YaHei", sans-serif';
+    ctx.fillText('💰' + def.cost, x + cw / 2, my + 68);
+  });
+}
+
+function drawTowerPanel(ui) {
+  const t = ui.tower;
+  const st = towerStats(t);
+  const pw = 132, ph = 128;
+  let px = t.x - pw / 2, py = t.y - ph - 24;
+  px = Math.max(6, Math.min(px, W - pw - 6));
+  py = Math.max(6, Math.min(py, H - ph - 6));
+  ui.panelRect = { px, py, pw, ph };
+
+  roundRect(px, py, pw, ph, 10);
+  ctx.fillStyle = 'rgba(40,46,40,.96)';
+  ctx.fill();
+
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffd24a';
+  ctx.font = 'bold 14px "Microsoft YaHei", sans-serif';
+  ctx.fillText(`${st.name}  Lv.${t.level}`, px + 12, py + 20);
+  ctx.fillStyle = '#d8e0d8';
+  ctx.font = '12px "Microsoft YaHei", sans-serif';
+  ctx.fillText(`攻击力：${Math.round(st.damage)}`, px + 12, py + 42);
+  ctx.fillText(`射程：${Math.round(st.range)}`, px + 12, py + 60);
+
+  // 升级按钮
+  const canUp = t.level < MAX_LEVEL;
+  const uc = canUp ? upgradeCost(t) : 0;
+  ctx.fillStyle = canUp ? 'rgba(91,141,239,.9)' : 'rgba(255,255,255,.08)';
+  roundRect(px + 10, py + 76, pw - 20, 22, 6); ctx.fill();
+  ctx.fillStyle = canUp ? '#fff' : '#888';
+  ctx.textAlign = 'center'; ctx.font = '12px "Microsoft YaHei", sans-serif';
+  ctx.fillText(canUp ? `⬆ 升级 (💰${uc})` : '已满级', px + pw / 2, py + 87);
+
+  // 出售按钮
+  ctx.fillStyle = 'rgba(224,90,90,.9)';
+  roundRect(px + 10, py + 102, pw - 20, 22, 6); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.fillText(`💰 出售 (返${sellValue(t)})`, px + pw / 2, py + 113);
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+// =========================================================
+// 输入处理
+// =========================================================
+function posInRect(px, py, rect) {
+  return px >= rect.x && px <= rect.x + rect.w && py >= rect.y && py <= rect.y + rect.h;
+}
+
+canvas.addEventListener('mousemove', e => {
+  mouse.x = e.offsetX; mouse.y = e.offsetY;
+});
+
+canvas.addEventListener('mouseleave', () => { mouse.x = -1; mouse.y = -1; });
+
+canvas.addEventListener('mousedown', e => {
+  if (gameState !== 'running') return;
+  const mx = e.offsetX, my = e.offsetY;
+
+  // 1. 处理建造菜单
+  if (ui && ui.kind === 'build' && ui.menuRect) {
+    const { mx: bx, my: by, cw, ch, gap, types } = ui.menuRect;
+    for (let i = 0; i < types.length; i++) {
+      const x = bx + i * (cw + gap);
+      if (mx >= x && mx <= x + cw && my >= by && my <= by + ch) {
+        placeTower(ui.col, ui.row, types[i]);
+        return;
+      }
+    }
+    ui = null; return;
+  }
+
+  // 2. 处理塔详情面板
+  if (ui && ui.kind === 'tower' && ui.panelRect) {
+    const { px, py, pw, ph } = ui.panelRect;
+    if (mx >= px && mx <= px + pw && my >= py && my <= py + ph) {
+      if (mx >= px + 10 && mx <= px + pw - 10 && my >= py + 76 && my <= py + 98) {
+        upgradeTower(ui.tower); return;
+      }
+      if (mx >= px + 10 && mx <= px + pw - 10 && my >= py + 102 && my <= py + 124) {
+        sellTower(ui.tower); return;
+      }
+    }
+    ui = null;
+    // 继续向下检测是否点到别的塔/建造点
+    handleMapClick(mx, my);
+    return;
+  }
+
+  handleMapClick(mx, my);
+});
+
+function handleMapClick(mx, my) {
+  // 点击已有塔
+  for (const t of towers) {
+    if (Math.hypot(mx - t.x, my - t.y) <= 20) {
+      ui = { kind: 'tower', tower: t };
+      return;
+    }
+  }
+  // 点击建造点
+  for (const [c, r] of BUILD_SPOTS) {
+    const x = c * CELL + CELL / 2, y = r * CELL + CELL / 2;
+    if (Math.hypot(mx - x, my - y) <= 24) {
+      if (towers.some(t => t.col === c && t.row === r)) return;
+      ui = { kind: 'build', col: c, row: r, x, y };
+      return;
+    }
+  }
+  ui = null;
+}
+
+// =========================================================
+// HUD 与按钮
+// =========================================================
+function updateHUD() {
+  $('money').textContent = money;
+  $('wave').textContent = `${waveIndex} / ${WAVES.length}`;
+  $('lives').textContent = lives;
+}
+
+$('startBtn').addEventListener('click', () => {
+  if (gameState === 'idle') startGame();
+  else if (gameState === 'running') { gameState = 'paused'; $('startBtn').textContent = '▶ 继续'; }
+  else if (gameState === 'paused') { gameState = 'running'; $('startBtn').textContent = '⏸ 暂停'; }
+  else if (gameState === 'won' || gameState === 'lost') startGame();
+});
+
+$('speedBtn').addEventListener('click', () => {
+  speedMult = speedMult === 1 ? 2 : 1;
+  $('speedBtn').textContent = speedMult === 1 ? '⏩ x1' : '⏩ x2';
+});
+
+$('restartBtn').addEventListener('click', () => {
+  reset();
+  $('startBtn').textContent = '开始游戏';
+});
+
+// =========================================================
+// 主循环
+// =========================================================
+let lastTime = performance.now();
+function loop(now) {
+  let dt = (now - lastTime) / 1000;
+  lastTime = now;
+  if (dt > 0.05) dt = 0.05; // 防止切后台跳帧
+  if (gameState === 'running') {
+    update(dt * speedMult);
+  }
+  draw();
+  updateHUD();
+  requestAnimationFrame(loop);
+}
+
+// 启动
+reset();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
